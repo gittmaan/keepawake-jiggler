@@ -4,6 +4,8 @@
 // The pointer nudge reproduces the "Move pointer slightly" feature of
 // Vorssaint 3.4.4. It can be aimed at one window or application instead of
 // the whole screen; see README.md for what that does and does not achieve.
+//
+// On macOS, -menubar runs it as a menu bar item with no Dock icon.
 package main
 
 import (
@@ -14,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,8 +35,6 @@ func main() {
 }
 
 func run() error {
-	// SetThreadExecutionState is per-thread, so the goroutine that takes and
-	// releases the assertion must stay on one OS thread.
 	runtime.LockOSThread()
 
 	var (
@@ -46,8 +47,14 @@ func run() error {
 		listTargetsFlag = flag.Bool("list-targets", false, "list the windows a nudge can be aimed at, then exit")
 		hidFocus        = flag.Bool("hid-focus", false, "macOS: bring the target forward, send real pointer and key input, then restore focus (needed for Citrix/VDI)")
 		hidKey          = flag.String("key", "ctrl", "key tapped by -hid-focus: ctrl, shift or f16-f19 (F13-F15 are refused: brightness / Print Screen)")
+		menubarFlag     = flag.Bool("menubar", false, "macOS: run as a menu bar item with no Dock icon")
+		hidden          = flag.Bool("hidden", false, "with -menubar: start with the icon hidden (launch the app again to show it)")
 	)
 	flag.Parse()
+
+	// Which flags were typed on this launch; they beat saved menu settings.
+	explicit := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	backend := platform.New()
 
@@ -55,118 +62,47 @@ func run() error {
 		return printTargets(backend)
 	}
 
-	if *interval <= 0 {
+	cfg := config{
+		Jiggle:       *jiggle,
+		Interval:     *interval,
+		TargetPID:    *targetPID,
+		TargetApp:    *targetApp,
+		Watch:        *watchTarget,
+		DisplaySleep: *displaySlee,
+		HIDFocus:     *hidFocus,
+		Key:          *hidKey,
+	}
+
+	// Opening the .app from Finder passes no flags: that means menu bar mode.
+	menubar := *menubarFlag || (flag.NFlag() == 0 && insideAppBundle())
+	if *hidden && !menubar {
+		return errors.New("-hidden needs -menubar")
+	}
+	if menubar {
+		if path, err := settingsPath(); err == nil {
+			if s, ok := loadSettings(path); ok {
+				cfg = applySaved(cfg, s, explicit)
+			}
+		}
+		return runMenuBar(cfg, backend, *hidden)
+	}
+
+	if cfg.Interval <= 0 {
 		return errors.New("-interval must be positive")
-	}
-
-	opts := core.Options{
-		Jiggle:              *jiggle,
-		Interval:            *interval,
-		PreventDisplaySleep: *displaySlee,
-	}
-
-	if *targetPID != 0 || *targetApp != "" {
-		target, err := resolveTarget(backend, *targetPID, *targetApp)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(os.Stderr, "aiming the nudge at %s\n", describeTarget(target))
-		opts.Target = &target
-	}
-
-	if *hidFocus {
-		if opts.Target == nil {
-			return errors.New("-hid-focus needs -target-pid or -target-app")
-		}
-		wrapped, err := platform.WithFocusNudge(backend, *hidKey)
-		if err != nil {
-			return err
-		}
-		backend = wrapped
-		opts.Jiggle = true
-		fmt.Fprintf(os.Stderr, "focus mode: every %s the target is brought forward, nudged with the pointer and the %s key, then focus is restored\n",
-			opts.Interval, *hidKey)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-
-	ticks := make(chan time.Time)
-	if opts.Jiggle {
-		ticker := time.NewTicker(opts.Interval)
-		defer ticker.Stop()
-		go func() {
-			for t := range ticker.C {
-				select {
-				case ticks <- t:
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-	}
-
-	runner := &core.Runner{Backend: backend}
-
-	if *watchTarget {
-		if opts.Target == nil {
-			return errors.New("-watch-target needs -target-pid or -target-app")
-		}
-		fmt.Fprintf(os.Stderr, "keeping the machine awake only while %s is in the foreground\n", describeTarget(*opts.Target))
-		return runner.RunWhile(ctx, opts, ticks, func() (bool, error) {
-			return platform.IsFocused(*opts.Target)
-		})
-	}
-
-	fmt.Fprintln(os.Stderr, "keeping the machine awake; press Ctrl-C to stop")
-	return runner.Run(ctx, opts, ticks)
+	return runSession(ctx, backend, cfg, nil)
 }
 
-// describeTarget renders a target for the log line.
-func describeTarget(t core.Target) string {
-	switch {
-	case t.Title != "" && t.App != "":
-		return t.App + " — " + t.Title
-	case t.Title != "":
-		return t.Title
-	case t.App != "":
-		return t.App
-	default:
-		return fmt.Sprintf("pid %d", t.PID)
-	}
-}
-
-// resolveTarget finds the window to aim at. When several windows match a
-// name (a launcher plus the desktop session, say) the largest one wins, so
-// "Citrix Viewer" picks the session window rather than a helper.
-func resolveTarget(backend core.Backend, pid int, app string) (core.Target, error) {
-	if pid != 0 {
-		t, ok := platform.TargetByPID(backend, int32(pid))
-		if !ok {
-			return core.Target{}, fmt.Errorf("no window found for process %d", pid)
-		}
-		return t, nil
-	}
-	targets, err := backend.ListTargets()
+// insideAppBundle reports whether this binary was started from a .app.
+func insideAppBundle() bool {
+	exe, err := os.Executable()
 	if err != nil {
-		return core.Target{}, err
+		return false
 	}
-	var best core.Target
-	var bestArea float64
-	found := false
-	for _, t := range targets {
-		if !platform.MatchesApp(t, app) {
-			continue
-		}
-		area := (t.Bounds.MaxX - t.Bounds.MinX) * (t.Bounds.MaxY - t.Bounds.MinY)
-		if !found || area > bestArea {
-			best, bestArea, found = t, area, true
-		}
-	}
-	if !found {
-		return core.Target{}, fmt.Errorf("no window matched %q", app)
-	}
-	return best, nil
+	return strings.Contains(exe, ".app/Contents/MacOS/")
 }
 
 // printTargets prints the windows a nudge can be aimed at.
