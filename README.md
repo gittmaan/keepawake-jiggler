@@ -85,10 +85,26 @@ target is looked up again on every round, so restarting Citrix Viewer is fine.
 ## Menu bar app (macOS)
 
 `-menubar` runs the same thing as a menu bar item with no Dock icon. The menu
-shows the current status and offers Pause/Resume, the interval (30 s – 5 min),
-the key, Hide Icon and Quit. A grey icon means paused. Interval and key changes
-are remembered in `~/Library/Application Support/keepawake-jiggler/settings.json`;
-flags given on the command line win over what was remembered.
+shows the current status and offers:
+
+- **Apps** — every app that currently has a window, on this Space or another.
+  Tick **any number** of them; each is kept alive on every round. Apps you ticked
+  earlier stay listed when they are not running, so you can untick them, and
+  *Clear Selection* unticks everything. The list refreshes each time you open the
+  menu. With nothing ticked it still keeps the Mac itself awake with a global
+  nudge.
+- **Interval** — 30 s, 1, 2, 5 or 10 minutes, or **Custom…** for anything from
+  5 seconds to 24 hours. Type seconds (`45`) or a duration (`90s`, `3m`, `1h30m`).
+- **Key**, **Pause/Resume**, **Nudge Now**, **Accessibility Settings…**, **Show Log**,
+  **Hide Icon** and **Quit**. A grey icon means paused.
+
+Chosen apps are kept alive with real input (see `-hid-focus` above), one after the
+other each round, so a longer app list means a longer focus-juggling burst. A chosen
+app that is not running is skipped, and picked up as soon as it appears.
+
+Your choices are remembered in
+`~/Library/Application Support/keepawake-jiggler/settings.json`; flags given on the
+command line win over what was remembered.
 
 **Invisible mode.** Choose *Hide Icon*, or start with `-hidden`. The icon
 disappears and the nudging carries on. Launch the app again (Spotlight, Finder,
@@ -98,10 +114,14 @@ or `pkill keepawake-jiggler`, stops it; hiding the icon does not.
 **Install with start-at-login:**
 
 ```
-scripts/macos-app.sh install -target-app "Citrix Viewer" -hid-focus
-scripts/macos-app.sh install -target-app "Citrix Viewer" -hid-focus -hidden   # no icon at all
+scripts/macos-app.sh install            # then pick your apps in the menu
+scripts/macos-app.sh install -hidden    # start with no icon at all
 scripts/macos-app.sh uninstall
 ```
+
+Choose apps and the interval from the menu rather than baking them into the
+login item: a flag like `-target-app` or `-interval` given at install time is
+"typed on every launch", so it overrides your menu choices at each login.
 
 This builds `dist/keepawake-jiggler.app` (an agent app, `LSUIElement`),
 copies it to `~/Applications`, and adds a login item
@@ -115,6 +135,43 @@ ad-hoc signature changes with every build, so you may be asked again after a
 rebuild. To avoid that, create a self-signed code-signing certificate in
 Keychain Access and build with `SIGN_IDENTITY="Your Certificate Name"`.
 
+### Checking that it really works
+
+1. **Accessibility first.** If the menu's top line says *⚠ Needs Accessibility
+   permission*, nothing else works: macOS drops every nudge and will not let the
+   app bring other apps forward. Use *Accessibility Settings…* in the menu, switch
+   keepawake-jiggler on, then quit and reopen it. If it stays on the warning after
+   a rebuild, run `tccutil reset Accessibility com.keepawake.jiggler`, reopen the
+   app and grant it again.
+2. **Nudge Now** runs one round immediately instead of waiting for the interval.
+   Otherwise nothing happens until a full interval has passed after starting the
+   app, changing an app or changing the interval; the status line says so
+   ("Running · 2 apps · first nudge in 1 minute").
+3. **Read the status line.** It is honest about what happened:
+   `Nudged 12:03:11 (2 apps)`, `Skipped Citrix Viewer (…)`, `Waiting for Slack`,
+   or `Failed: …`. *Skipped* means the app deliberately did nothing because you
+   were using the keyboard or mouse: it will not take focus while you are typing,
+   it waits for a 1.5 s pause for up to 10 s, and it does nothing if the app is
+   already in front and you used it in the last 30 s. Stop touching the Mac for a
+   few seconds after *Nudge Now* to see it act.
+4. **Show Log** opens `~/Library/Logs/keepawake-jiggler.log`, which records every
+   round and every step of a nudge, for example:
+
+   ```
+   12:03:10.120 round: 1 chosen target(s)
+   12:03:10.121 Citrix Viewer: found pid 4121, window 2560x1440
+   12:03:10.122 Citrix Viewer (pid 4121): start; frontmost app is pid 612, last keyboard/mouse input 8.2s ago
+   12:03:10.124 Citrix Viewer (pid 4121): bringing it forward
+   12:03:10.532 Citrix Viewer (pid 4121): window 2560x1440 at 0,0; moving the pointer to 1280,720
+   12:03:11.020 Citrix Viewer (pid 4121): tapped ctrl
+   12:03:11.171 Citrix Viewer (pid 4121): done; restored focus to pid 612, pointer put back
+   ```
+
+   The log starts with whether Accessibility was granted, and moves aside to
+   `.log.1` at 1 MB. From a terminal, `tail -f ~/Library/Logs/keepawake-jiggler.log`
+   follows it live, and `-verbose` prints the same lines to stderr when you run the
+   binary by hand.
+
 ## Usage
 
 ```
@@ -126,13 +183,14 @@ keepawake-jiggler [flags]
 | `-jiggle` | nudge the pointer at each interval |
 | `-interval 1m` | how often to nudge (default 1m, like Vorssaint's default) |
 | `-target-pid 1234` | aim the nudge at this process |
-| `-target-app Code` | aim the nudge at the window whose app or title contains this text (the largest match wins) |
-| `-hid-focus` | macOS: bring the target forward and send real pointer + key input, then restore focus (needs a target) |
+| `-target-app Code` | aim the nudge at this app: an exact app name first, else a substring of the app name or window title (the largest window wins). Repeat the flag or use commas for several apps |
+| `-hid-focus` | macOS: bring each target forward and send real pointer + key input, then restore focus (needs a target; always on in `-menubar`) |
 | `-key ctrl` | key tapped by `-hid-focus`: `ctrl`, `shift`, `f16`–`f19` |
 | `-watch-target` | hold the assertion only while the target application is in the foreground |
 | `-display-sleep` | also keep the display awake, not just the system |
 | `-menubar` | macOS: run as a menu bar item (also the default when opened from the `.app`) |
 | `-hidden` | with `-menubar`: start with the icon hidden |
+| `-verbose` | print a diagnostic line for every nudge step to stderr (the menu bar app always writes them to its log file) |
 | `-list-targets` | list aimable windows, then exit |
 
 The process runs until interrupted; Ctrl-C releases the assertions.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,19 +16,72 @@ import (
 
 // config is everything that decides how one keep-awake session behaves.
 type config struct {
-	Jiggle       bool
-	Interval     time.Duration
-	TargetPID    int
-	TargetApp    string
+	Jiggle    bool
+	Interval  time.Duration
+	TargetPID int
+	// TargetApps are the apps to keep alive, by application name. Any number.
+	TargetApps   []string
 	Watch        bool
 	DisplaySleep bool
 	HIDFocus     bool
 	Key          string
 
-	// Tolerant keeps a session running when the target window cannot be
-	// found yet. The menu bar app sets it, because Citrix Viewer may be
-	// started long after the app is.
+	// Tolerant keeps a session running when a target cannot be found yet or
+	// none is chosen. The menu bar app sets it: apps come and go, and with no
+	// app chosen it still keeps the Mac awake.
 	Tolerant bool
+}
+
+// targetRef names one thing to keep alive: a process or an application.
+type targetRef struct {
+	PID int
+	App string
+}
+
+func (r targetRef) label() string {
+	if r.App != "" {
+		return r.App
+	}
+	return fmt.Sprintf("pid %d", r.PID)
+}
+
+// refs lists every target the config asks for.
+func (c config) refs() []targetRef {
+	var refs []targetRef
+	if c.TargetPID != 0 {
+		refs = append(refs, targetRef{PID: c.TargetPID})
+	}
+	for _, a := range c.TargetApps {
+		if a = strings.TrimSpace(a); a != "" {
+			refs = append(refs, targetRef{App: a})
+		}
+	}
+	return refs
+}
+
+// buildBackend wraps base for the config: real-input nudging when asked for,
+// and a lookup of the chosen apps on every nudge.
+func buildBackend(base core.Backend, cfg config, status func(string)) (core.Backend, []targetRef, error) {
+	refs := cfg.refs()
+	backend := base
+	if cfg.HIDFocus {
+		switch {
+		case len(refs) > 0:
+			wrapped, err := platform.WithFocusNudge(backend, cfg.Key)
+			if err != nil {
+				return nil, nil, err
+			}
+			backend = wrapped
+		case !cfg.Tolerant:
+			return nil, nil, errors.New("-hid-focus needs -target-pid or -target-app")
+		}
+	}
+	if len(refs) > 0 {
+		// Look the windows up again on every nudge, so a restarted app (new
+		// process id, new window) or one on another Space is picked up.
+		backend = &liveBackend{Backend: backend, base: base, refs: refs, status: status}
+	}
+	return backend, refs, nil
 }
 
 // runSession holds the power assertions and nudges until ctx is cancelled.
@@ -48,44 +102,44 @@ func runSession(ctx context.Context, base core.Backend, cfg config, status func(
 		return errors.New("-interval must be positive")
 	}
 
+	logf("session start: every %s, apps %q, pid %d, real input %v, key %s",
+		cfg.Interval, cfg.TargetApps, cfg.TargetPID, cfg.HIDFocus, cfg.Key)
+
 	opts := core.Options{
 		Jiggle:              cfg.Jiggle || cfg.HIDFocus,
 		Interval:            cfg.Interval,
 		PreventDisplaySleep: cfg.DisplaySleep,
 	}
-	backend := base
 
-	if cfg.TargetPID != 0 || cfg.TargetApp != "" {
-		target, err := resolveTarget(base, cfg.TargetPID, cfg.TargetApp)
-		switch {
-		case err == nil:
-			fmt.Fprintf(os.Stderr, "aiming the nudge at %s\n", describeTarget(target))
-		case cfg.Tolerant:
-			target = core.Target{PID: int32(cfg.TargetPID), App: cfg.TargetApp}
-			status("Waiting for " + describeTarget(target))
-		default:
-			return err
+	refs := cfg.refs()
+	if len(refs) > 0 {
+		for _, r := range refs {
+			t, err := resolveRef(base, r)
+			switch {
+			case err == nil:
+				fmt.Fprintf(os.Stderr, "aiming the nudge at %s\n", describeTarget(t))
+				logf("%s: found, pid %d", r.label(), t.PID)
+			case cfg.Tolerant:
+				// Not running yet; it is looked up again on every nudge.
+				logf("%s: not running yet", r.label())
+			default:
+				return err
+			}
 		}
-		opts.Target = &target
+		// The runner only needs to know that a target exists. The real
+		// windows are looked up per nudge, and the empty bounds tell the
+		// runner not to confine the nudge to this stand-in.
+		stand := placeholderTarget(refs[0])
+		opts.Target = &stand
 	}
 
-	if cfg.HIDFocus {
-		if opts.Target == nil {
-			return errors.New("-hid-focus needs -target-pid or -target-app")
-		}
-		wrapped, err := platform.WithFocusNudge(backend, cfg.Key)
-		if err != nil {
-			return err
-		}
-		backend = wrapped
-		fmt.Fprintf(os.Stderr, "focus mode: every %s the target is brought forward, nudged with the pointer and the %s key, then focus is restored\n",
+	backend, _, err := buildBackend(base, cfg, status)
+	if err != nil {
+		return err
+	}
+	if cfg.HIDFocus && len(refs) > 0 {
+		fmt.Fprintf(os.Stderr, "focus mode: every %s each target is brought forward, nudged with the pointer and the %s key, then focus is restored\n",
 			opts.Interval, cfg.Key)
-	}
-
-	if opts.Target != nil {
-		// Look the window up again on every nudge, so a restarted Citrix
-		// Viewer (new process id, new window) is picked up.
-		backend = &liveBackend{Backend: backend, base: base, pid: cfg.TargetPID, app: cfg.TargetApp, status: status}
 	}
 
 	// A nil channel makes RunWhile poll its gate on its own cadence.
@@ -113,16 +167,21 @@ func runSession(ctx context.Context, base core.Backend, cfg config, status func(
 	runner := &core.Runner{Backend: backend}
 
 	if cfg.Watch {
-		if opts.Target == nil {
+		if len(refs) == 0 {
 			return errors.New("-watch-target needs -target-pid or -target-app")
 		}
-		fmt.Fprintf(os.Stderr, "keeping the machine awake only while %s is in the foreground\n", describeTarget(*opts.Target))
+		fmt.Fprintf(os.Stderr, "keeping the machine awake only while one of %s is in the foreground\n", labels(refs))
 		return runner.RunWhile(ctx, opts, ticks, func() (bool, error) {
-			t, err := resolveTarget(base, cfg.TargetPID, cfg.TargetApp)
-			if err != nil {
-				return false, nil // not running, so certainly not in front
+			for _, r := range refs {
+				t, err := resolveRef(base, r)
+				if err != nil {
+					continue // not running, so certainly not in front
+				}
+				if focused, err := platform.IsFocused(t); err == nil && focused {
+					return true, nil
+				}
 			}
-			return platform.IsFocused(t)
+			return false, nil
 		})
 	}
 
@@ -130,35 +189,120 @@ func runSession(ctx context.Context, base core.Backend, cfg config, status func(
 	return runner.Run(ctx, opts, ticks)
 }
 
-// liveBackend re-resolves the target before every nudge and reports how it
-// went.
+// placeholderTarget stands in for the real window(s) in core.Options.
+func placeholderTarget(r targetRef) core.Target {
+	return core.Target{
+		PID: int32(r.PID),
+		App: r.App,
+		// min > max: core.Rect.IsEmpty, so the nudge is not confined to it.
+		Bounds: core.Rect{MinX: 1, MinY: 1, MaxX: 0, MaxY: 0},
+	}
+}
+
+func labels(refs []targetRef) string {
+	names := make([]string, len(refs))
+	for i, r := range refs {
+		names[i] = r.label()
+	}
+	return strings.Join(names, ", ")
+}
+
+// liveBackend nudges every target, looking each one up again first, and
+// reports how it went.
 type liveBackend struct {
 	core.Backend
 	base   core.Backend
-	pid    int
-	app    string
+	refs   []targetRef
 	status func(string)
 }
 
+// JiggleTarget is called once per interval by the runner; it ignores the
+// stand-in target and nudges all the real ones, one after the other.
 func (l *liveBackend) JiggleTarget(_ core.Target, at core.Point) error {
-	t, err := resolveTarget(l.base, l.pid, l.app)
-	if err != nil {
-		l.status("Waiting for " + l.label())
-		return nil
+	var (
+		done                     int
+		missing, skipped, failed []string
+		firstErr                 error
+	)
+	logf("round: %d chosen target(s)", len(l.refs))
+	for _, r := range l.refs {
+		t, err := resolveRef(l.base, r)
+		if err != nil {
+			logf("%s: not found (%v)", r.label(), err)
+			missing = append(missing, r.label())
+			continue
+		}
+		logf("%s: found pid %d, window %.0fx%.0f", r.label(), t.PID, t.Bounds.MaxX-t.Bounds.MinX, t.Bounds.MaxY-t.Bounds.MinY)
+		pt := at
+		if !t.Bounds.IsEmpty() {
+			// Aim inside this window, not wherever the pointer happens to be.
+			c := core.Point{X: (t.Bounds.MinX + t.Bounds.MaxX) / 2, Y: (t.Bounds.MinY + t.Bounds.MaxY) / 2}
+			if p, ok := core.NudgeTarget(c, t.Bounds, &t.Bounds); ok {
+				pt = p
+			}
+		}
+		err = l.Backend.JiggleTarget(t, pt)
+		if reason, ok := platform.IsSkipped(err); ok {
+			skipped = append(skipped, r.label()+" ("+reason+")")
+			continue
+		}
+		if err != nil {
+			failed = append(failed, r.label()+": "+err.Error())
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		done++
 	}
-	if err := l.Backend.JiggleTarget(t, at); err != nil {
-		l.status("Nudge failed: " + err.Error())
-		return err
-	}
-	l.status("Last check " + time.Now().Format("15:04:05"))
-	return nil
+	s := summary(done, missing, skipped, failed, time.Now())
+	logf("round result: %s", s)
+	l.status(s)
+	return firstErr
 }
 
-func (l *liveBackend) label() string {
-	if l.app != "" {
-		return l.app
+// summary builds the status line for one round of nudges. "Nudged" is only
+// ever said for an app that really was brought forward and nudged.
+func summary(done int, missing, skipped, failed []string, now time.Time) string {
+	var parts []string
+	if done > 0 {
+		parts = append(parts, fmt.Sprintf("Nudged %s (%s)", now.Format("15:04:05"), plural(done, "app")))
 	}
-	return fmt.Sprintf("pid %d", l.pid)
+	if len(missing) > 0 {
+		parts = append(parts, "waiting for "+strings.Join(missing, ", "))
+	}
+	if len(skipped) > 0 {
+		parts = append(parts, "skipped "+strings.Join(skipped, "; "))
+	}
+	if len(failed) > 0 {
+		parts = append(parts, "failed: "+strings.Join(failed, "; "))
+	}
+	s := strings.Join(parts, " · ")
+	if done == 0 && s != "" {
+		s = strings.ToUpper(s[:1]) + s[1:]
+	}
+	return s
+}
+
+// nudgeGlobalOnce moves the pointer one point, system-wide.
+func nudgeGlobalOnce(b core.Backend) error {
+	cur, err := b.PointerLocation()
+	if err != nil {
+		return err
+	}
+	displays, err := b.DisplayBounds()
+	if err != nil {
+		return err
+	}
+	display, ok := core.DisplayFor(cur, displays)
+	if !ok {
+		return errors.New("the pointer is outside every display")
+	}
+	at, ok := core.NudgeTarget(cur, display, nil)
+	if !ok {
+		return errors.New("no room to move the pointer")
+	}
+	return b.JiggleGlobal(at)
 }
 
 // session runs at most one runSession at a time. Starting a new one stops
@@ -200,9 +344,38 @@ func (s *session) Start(cfg config, status func(string)) {
 				status(msg)
 			}
 		}
-		if err := runSession(ctx, s.base, cfg, quiet); err != nil && !errors.Is(err, context.Canceled) {
+		err := runSession(ctx, s.base, cfg, quiet)
+		logf("session end: %v", err)
+		if err != nil && !errors.Is(err, context.Canceled) {
 			quiet("Stopped: " + err.Error())
 		}
+	}()
+}
+
+// NudgeNow runs one round straight away instead of waiting for the interval,
+// and reports the result in the status line. It is how to check that nudging
+// really works.
+func (s *session) NudgeNow(cfg config, status func(string)) {
+	go func() {
+		logf("nudge now: requested from the menu")
+		backend, refs, err := buildBackend(s.base, cfg, status)
+		if err != nil {
+			logf("nudge now: %v", err)
+			status("Nudge failed: " + err.Error())
+			return
+		}
+		if len(refs) > 0 {
+			// liveBackend reports the result itself.
+			_ = backend.JiggleTarget(placeholderTarget(refs[0]), core.Point{})
+			return
+		}
+		if err := nudgeGlobalOnce(s.base); err != nil {
+			logf("nudge now: %v", err)
+			status("Nudge failed: " + err.Error())
+			return
+		}
+		logf("nudge now: no app chosen, moved the pointer one point")
+		status("Nudged " + time.Now().Format("15:04:05") + " (no app chosen: moved the pointer)")
 	}()
 }
 
@@ -246,26 +419,39 @@ func describeTarget(t core.Target) string {
 	}
 }
 
-// resolveTarget finds the window to aim at. When several windows match a
-// name (a launcher plus the desktop session, say) the largest one wins, so
-// "Citrix Viewer" picks the session window rather than a helper.
-func resolveTarget(backend core.Backend, pid int, app string) (core.Target, error) {
-	if pid != 0 {
-		t, ok := platform.TargetByPID(backend, int32(pid))
+// resolveRef finds the window to aim at for one target, including windows on
+// other Spaces. When an app has several windows (a launcher plus the desktop
+// session, say) the largest wins, so "Citrix Viewer" picks the session
+// window rather than a helper. An app name matches exactly first; if nothing
+// has exactly that name it falls back to a substring of the app name or the
+// window title, which is what -target-app has always done.
+func resolveRef(backend core.Backend, r targetRef) (core.Target, error) {
+	if r.PID != 0 {
+		t, ok := platform.TargetByPID(backend, int32(r.PID))
 		if !ok {
-			return core.Target{}, fmt.Errorf("no window found for process %d", pid)
+			return core.Target{}, fmt.Errorf("no window found for process %d", r.PID)
 		}
 		return t, nil
 	}
-	targets, err := backend.ListTargets()
+	targets, err := platform.AllTargets(backend)
 	if err != nil {
 		return core.Target{}, err
 	}
+	if t, ok := largestWindow(targets, func(t core.Target) bool { return strings.EqualFold(t.App, r.App) }); ok {
+		return t, nil
+	}
+	if t, ok := largestWindow(targets, func(t core.Target) bool { return platform.MatchesApp(t, r.App) }); ok {
+		return t, nil
+	}
+	return core.Target{}, fmt.Errorf("no window matched %q", r.App)
+}
+
+func largestWindow(targets []core.Target, match func(core.Target) bool) (core.Target, bool) {
 	var best core.Target
 	var bestArea float64
 	found := false
 	for _, t := range targets {
-		if !platform.MatchesApp(t, app) {
+		if !match(t) {
 			continue
 		}
 		area := (t.Bounds.MaxX - t.Bounds.MinX) * (t.Bounds.MaxY - t.Bounds.MinY)
@@ -273,8 +459,5 @@ func resolveTarget(backend core.Backend, pid int, app string) (core.Target, erro
 			best, bestArea, found = t, area, true
 		}
 	}
-	if !found {
-		return core.Target{}, fmt.Errorf("no window matched %q", app)
-	}
-	return best, nil
+	return best, found
 }

@@ -7,9 +7,10 @@
 #   scripts/macos-app.sh uninstall             stop it and remove everything
 #   scripts/macos-app.sh print-plist [flags]   show the login item, change nothing
 #
-# Flags after "install" are passed to the app on its first launch and are then
-# remembered by it, for example:
-#   scripts/macos-app.sh install -target-app "Citrix Viewer" -hid-focus -hidden
+# Pick the apps to keep alive and the interval from the app's menu. Flags after
+# "install" are given to the app at every login and override what it remembered,
+# so only use them for things like -hidden:
+#   scripts/macos-app.sh install -hidden
 #
 # Environment:
 #   SIGN_IDENTITY  codesign identity (default "-", an ad-hoc signature)
@@ -135,5 +136,5 @@ case "$cmd" in
   install) install_app "$@" ;;
   uninstall) uninstall_app ;;
   print-plist) launch_agent_plist "$@" ;;
-  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; [[ -z "$cmd" ]] || exit 1 ;;
+  *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; [[ -z "$cmd" ]] || exit 1 ;;
 esac
