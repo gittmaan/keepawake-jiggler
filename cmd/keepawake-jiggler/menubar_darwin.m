@@ -1,10 +1,14 @@
 // Native macOS menu bar item for keepawake-jiggler.
 //
-// The menu is fixed; Go decides what each item means. Items are identified by
-// the strings in menubar.go (idPause, "interval:<seconds>", "key:<name>", ...).
+// The menu is fixed apart from the Apps submenu, which Go refills; Go decides
+// what each item means. Items are identified by the strings in menubar.go
+// (idPause, "interval:<seconds>", "key:<name>", "app:<name>", ...).
 
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+
+#include <stdlib.h>
+#include <string.h>
 
 #include "menubar_darwin.h"
 #include "_cgo_export.h"
@@ -13,7 +17,23 @@ static NSStatusItem *gItem;
 static NSMenu *gMenu;
 static id gTarget;
 
-@interface MBTarget : NSObject <NSApplicationDelegate>
+// Runs block on the main thread: at once if already there, queued otherwise.
+static void onMain(void (^block)(void)) {
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+static NSString *str(const char *s) {
+    if (s == NULL) {
+        return @"";
+    }
+    return [NSString stringWithUTF8String:s] ?: @"";
+}
+
+@interface MBTarget : NSObject <NSApplicationDelegate, NSMenuDelegate>
 - (void)clicked:(NSMenuItem *)sender;
 @end
 
@@ -23,6 +43,13 @@ static id gTarget;
     id ident = sender.representedObject;
     if ([ident isKindOfClass:[NSString class]]) {
         goMenuClicked((char *)[(NSString *)ident UTF8String]);
+    }
+}
+
+// Refresh the list of running apps just before the menu is shown.
+- (void)menuWillOpen:(NSMenu *)menu {
+    if (menu == gMenu) {
+        goMenuClicked((char *)"refresh");
     }
 }
 
@@ -45,8 +72,11 @@ static NSMenuItem *addItem(NSMenu *menu, NSString *title, NSString *ident, NSStr
     return item;
 }
 
-static void addSubmenu(NSMenu *menu, NSString *title, NSArray<NSArray<NSString *> *> *rows) {
+// Adds a submenu. The parent item gets ident too, so Go can retitle it.
+static NSMenuItem *addSubmenu(NSMenu *menu, NSString *title, NSString *ident,
+                              NSArray<NSArray<NSString *> *> *rows) {
     NSMenuItem *parent = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    parent.representedObject = ident;
     NSMenu *sub = [[NSMenu alloc] initWithTitle:title];
     sub.autoenablesItems = NO;
     for (NSArray<NSString *> *row in rows) {
@@ -54,6 +84,7 @@ static void addSubmenu(NSMenu *menu, NSString *title, NSArray<NSArray<NSString *
     }
     parent.submenu = sub;
     [menu addItem:parent];
+    return parent;
 }
 
 static NSMenuItem *findItem(NSMenu *menu, NSString *ident) {
@@ -74,7 +105,7 @@ static NSMenuItem *findItem(NSMenu *menu, NSString *ident) {
 
 void mb_init(const char *tooltip, int visible) {
     @autoreleasepool {
-        NSString *tip = tooltip ? ([NSString stringWithUTF8String:tooltip] ?: @"") : @"";
+        NSString *tip = str(tooltip);
 
         [NSApplication sharedApplication];
         // Accessory = no Dock icon and no app menu, only the status item.
@@ -84,21 +115,30 @@ void mb_init(const char *tooltip, int visible) {
 
         gMenu = [[NSMenu alloc] initWithTitle:@"keepawake-jiggler"];
         gMenu.autoenablesItems = NO;
+        gMenu.delegate = gTarget;
 
         NSMenuItem *status = [[NSMenuItem alloc] initWithTitle:@"Starting…" action:nil keyEquivalent:@""];
         status.representedObject = @"status";
         status.enabled = NO;
         [gMenu addItem:status];
         addItem(gMenu, @"Pause", @"pause", @"");
+        addItem(gMenu, @"Nudge Now", @"nudge-now", @"");
         [gMenu addItem:[NSMenuItem separatorItem]];
 
-        addSubmenu(gMenu, @"Interval", @[
+        // Filled by mb_set_apps each time the menu opens.
+        addSubmenu(gMenu, @"Apps", @"apps", @[]);
+
+        NSMenuItem *interval = addSubmenu(gMenu, @"Interval", @"interval", @[
             @[@"30 seconds", @"interval:30"],
             @[@"1 minute",   @"interval:60"],
             @[@"2 minutes",  @"interval:120"],
             @[@"5 minutes",  @"interval:300"],
+            @[@"10 minutes", @"interval:600"],
         ]);
-        addSubmenu(gMenu, @"Key", @[
+        [interval.submenu addItem:[NSMenuItem separatorItem]];
+        addItem(interval.submenu, @"Custom…", @"interval-custom", @"");
+
+        addSubmenu(gMenu, @"Key", @"key", @[
             @[@"Control", @"key:ctrl"],
             @[@"Shift",   @"key:shift"],
             @[@"F16",     @"key:f16"],
@@ -107,6 +147,8 @@ void mb_init(const char *tooltip, int visible) {
             @[@"F19",     @"key:f19"],
         ]);
         [gMenu addItem:[NSMenuItem separatorItem]];
+        addItem(gMenu, @"Accessibility Settings…", @"open-accessibility", @"");
+        addItem(gMenu, @"Show Log", @"show-log", @"");
         addItem(gMenu, @"Hide Icon", @"hide", @"");
         addItem(gMenu, @"Quit keepawake-jiggler", @"quit", @"q");
 
@@ -154,12 +196,12 @@ void mb_stop(void) {
 }
 
 void mb_set_title(const char *ident, const char *title) {
-    NSString *i = ident ? [NSString stringWithUTF8String:ident] : nil;
-    NSString *t = title ? ([NSString stringWithUTF8String:title] ?: @"") : @"";
-    if (!i) {
+    if (ident == NULL) {
         return;
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
+    NSString *i = str(ident);
+    NSString *t = str(title);
+    onMain(^{
         NSMenuItem *item = findItem(gMenu, i);
         if (item) {
             item.title = t;
@@ -168,11 +210,11 @@ void mb_set_title(const char *ident, const char *title) {
 }
 
 void mb_set_checked(const char *ident, int on) {
-    NSString *i = ident ? [NSString stringWithUTF8String:ident] : nil;
-    if (!i) {
+    if (ident == NULL) {
         return;
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
+    NSString *i = str(ident);
+    onMain(^{
         NSMenuItem *item = findItem(gMenu, i);
         if (item) {
             item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
@@ -181,14 +223,82 @@ void mb_set_checked(const char *ident, int on) {
 }
 
 void mb_set_visible(int visible) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    onMain(^{
         gItem.visible = (visible != 0);
     });
 }
 
 void mb_set_dimmed(int dimmed) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    onMain(^{
         gItem.button.appearsDisabled = (dimmed != 0);
+    });
+}
+
+void mb_set_apps(const char *names, const char *selected) {
+    NSString *n = str(names);
+    NSString *s = str(selected);
+    onMain(^{
+        NSMenuItem *parent = findItem(gMenu, @"apps");
+        if (!parent || !parent.submenu) {
+            return;
+        }
+        NSMenu *sub = parent.submenu;
+        [sub removeAllItems];
+
+        NSArray<NSString *> *all = n.length ? [n componentsSeparatedByString:@"\n"] : @[];
+        NSSet<NSString *> *chosen = [NSSet setWithArray:(s.length ? [s componentsSeparatedByString:@"\n"] : @[])];
+
+        for (NSString *name in all) {
+            NSMenuItem *item = addItem(sub, name, [@"app:" stringByAppendingString:name], @"");
+            item.state = [chosen containsObject:name] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        if (all.count == 0) {
+            NSMenuItem *none = [[NSMenuItem alloc] initWithTitle:@"No app windows found" action:nil keyEquivalent:@""];
+            none.enabled = NO;
+            [sub addItem:none];
+        }
+        [sub addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *clear = addItem(sub, @"Clear Selection", @"apps-clear", @"");
+        clear.enabled = chosen.count > 0;
+    });
+}
+
+char *mb_prompt_interval(const char *current) {
+    __block char *result = NULL;
+    NSString *cur = str(current);
+    void (^work)(void) = ^{
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Nudge interval";
+        alert.informativeText = @"Enter seconds (45) or a duration such as 90s, 3m or 1h30m. Between 5 seconds and 24 hours.";
+        [alert addButtonWithTitle:@"OK"];
+        [alert addButtonWithTitle:@"Cancel"];
+        NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
+        field.stringValue = cur;
+        alert.accessoryView = field;
+        alert.window.initialFirstResponder = field;
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            result = strdup([field.stringValue UTF8String]);
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return result;
+}
+
+void mb_alert(const char *title, const char *message) {
+    NSString *t = str(title);
+    NSString *m = str(message);
+    onMain(^{
+        [NSApp activateIgnoringOtherApps:YES];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = t;
+        alert.informativeText = m;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
     });
 }
 

@@ -41,7 +41,6 @@ func run() error {
 		jiggle          = flag.Bool("jiggle", false, "nudge the pointer slightly at each interval")
 		interval        = flag.Duration("interval", time.Minute, "how often to nudge the pointer")
 		targetPID       = flag.Int("target-pid", 0, "aim the nudge at this process id instead of the whole screen")
-		targetApp       = flag.String("target-app", "", "aim the nudge at the window whose application or title contains this text")
 		watchTarget     = flag.Bool("watch-target", false, "keep the machine awake only while the target application is in the foreground")
 		displaySlee     = flag.Bool("display-sleep", false, "also keep the display awake, not just the system")
 		listTargetsFlag = flag.Bool("list-targets", false, "list the windows a nudge can be aimed at, then exit")
@@ -49,7 +48,10 @@ func run() error {
 		hidKey          = flag.String("key", "ctrl", "key tapped by -hid-focus: ctrl, shift or f16-f19 (F13-F15 are refused: brightness / Print Screen)")
 		menubarFlag     = flag.Bool("menubar", false, "macOS: run as a menu bar item with no Dock icon")
 		hidden          = flag.Bool("hidden", false, "with -menubar: start with the icon hidden (launch the app again to show it)")
+		verbose         = flag.Bool("verbose", false, "print a diagnostic line for every nudge step to stderr")
 	)
+	var targetApps stringList
+	flag.Var(&targetApps, "target-app", "aim the nudge at the app whose name or window title contains this text; repeat the flag or separate with commas for several apps")
 	flag.Parse()
 
 	// Which flags were typed on this launch; they beat saved menu settings.
@@ -66,7 +68,7 @@ func run() error {
 		Jiggle:       *jiggle,
 		Interval:     *interval,
 		TargetPID:    *targetPID,
-		TargetApp:    *targetApp,
+		TargetApps:   targetApps,
 		Watch:        *watchTarget,
 		DisplaySleep: *displaySlee,
 		HIDFocus:     *hidFocus,
@@ -77,6 +79,22 @@ func run() error {
 	menubar := *menubarFlag || (flag.NFlag() == 0 && insideAppBundle())
 	if *hidden && !menubar {
 		return errors.New("-hidden needs -menubar")
+	}
+
+	// Diagnostics: every nudge step goes to the log file in menu bar mode, and
+	// to stderr with -verbose.
+	platform.Logf = logf
+	if *verbose {
+		diag.addSink(os.Stderr)
+	}
+	if menubar {
+		if f, err := openLogFile(logFilePath()); err == nil {
+			defer f.Close()
+			diag.addSink(f)
+			logf("keepawake-jiggler starting in the menu bar; log file %s", logFilePath())
+		} else {
+			fmt.Fprintln(os.Stderr, "keepawake-jiggler: cannot open the log file:", err)
+		}
 	}
 	if menubar {
 		if path, err := settingsPath(); err == nil {
@@ -94,6 +112,22 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	return runSession(ctx, backend, cfg, nil)
+}
+
+// stringList is a flag that may be repeated and may hold comma-separated
+// values: -target-app "Citrix Viewer" -target-app Teams, or
+// -target-app "Citrix Viewer,Teams".
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
 }
 
 // insideAppBundle reports whether this binary was started from a .app.

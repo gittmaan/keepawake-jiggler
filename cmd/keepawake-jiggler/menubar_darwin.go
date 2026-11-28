@@ -13,12 +13,15 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 
 	"keepawake-jiggler/internal/core"
+	"keepawake-jiggler/internal/platform"
 )
 
 func init() {
@@ -53,6 +56,31 @@ func (cocoaTray) SetChecked(id string, on bool) {
 	C.mb_set_checked(cid, boolInt(on))
 }
 
+func (cocoaTray) SetApps(names, selected []string) {
+	cn, cs := C.CString(strings.Join(names, "\n")), C.CString(strings.Join(selected, "\n"))
+	defer C.free(unsafe.Pointer(cn))
+	defer C.free(unsafe.Pointer(cs))
+	C.mb_set_apps(cn, cs)
+}
+
+func (cocoaTray) PromptInterval(current string) (string, bool) {
+	cc := C.CString(current)
+	defer C.free(unsafe.Pointer(cc))
+	res := C.mb_prompt_interval(cc)
+	if res == nil {
+		return "", false
+	}
+	defer C.free(unsafe.Pointer(res))
+	return C.GoString(res), true
+}
+
+func (cocoaTray) Alert(title, message string) {
+	ct, cm := C.CString(title), C.CString(message)
+	defer C.free(unsafe.Pointer(ct))
+	defer C.free(unsafe.Pointer(cm))
+	C.mb_alert(ct, cm)
+}
+
 func (cocoaTray) SetVisible(visible bool) { C.mb_set_visible(boolInt(visible)) }
 func (cocoaTray) SetDimmed(dimmed bool)   { C.mb_set_dimmed(boolInt(dimmed)) }
 func (cocoaTray) Stop()                   { C.mb_stop() }
@@ -69,6 +97,9 @@ func boolInt(b bool) C.int {
 func runMenuBar(cfg config, backend core.Backend, hidden bool) error {
 	cfg.Jiggle = true
 	cfg.Tolerant = true
+	// Chosen apps are kept alive with real input: a per-process nudge never
+	// reaches a remote session such as Citrix.
+	cfg.HIDFocus = true
 
 	path, _ := settingsPath()
 	save := func(c config) {
@@ -78,7 +109,18 @@ func runMenuBar(cfg config, backend core.Backend, hidden bool) error {
 	}
 	trusted := func() bool { return C.mb_is_trusted() != 0 }
 
-	ctl := newController(cocoaTray{}, &session{base: backend}, cfg, hidden, save, trusted)
+	ctl := newController(cocoaTray{}, &session{base: backend}, cfg, hidden, save, trusted, platform.RunningApps)
+	ctl.openLog = func() {
+		if err := exec.Command("/usr/bin/open", logFilePath()).Start(); err != nil {
+			logf("could not open the log: %v", err)
+		}
+	}
+	ctl.openAccessibility = func() {
+		const pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+		if err := exec.Command("/usr/bin/open", pane).Start(); err != nil {
+			logf("could not open the Accessibility settings: %v", err)
+		}
+	}
 
 	release, already, err := acquireSingleton(socketPath(), func() { ctl.Handle(idShow) })
 	if err != nil {
@@ -104,7 +146,13 @@ func runMenuBar(cfg config, backend core.Backend, hidden bool) error {
 	tip := C.CString("keepawake-jiggler")
 	defer C.free(unsafe.Pointer(tip))
 	C.mb_init(tip, boolInt(!hidden))
-	C.mb_request_accessibility() // shows the system prompt only if not yet granted
+	granted := C.mb_request_accessibility() != 0 // shows the system prompt only if not yet granted
+	exe, _ := os.Executable()
+	logf("accessibility granted for %s: %v", exe, granted)
+	if !granted {
+		logf("NOT granted: macOS drops every nudge and refuses to bring apps forward until it is. " +
+			"System Settings > Privacy & Security > Accessibility, switch keepawake-jiggler on, then quit and reopen it.")
+	}
 
 	ctl.start()
 	C.mb_loop()

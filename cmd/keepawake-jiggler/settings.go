@@ -10,11 +10,13 @@ import (
 // savedSettings is the part of config that the menu bar app remembers
 // between launches, so a login-launched copy comes back the way it was left.
 type savedSettings struct {
-	IntervalSeconds int    `json:"interval_seconds"`
-	Key             string `json:"key"`
-	TargetApp       string `json:"target_app"`
-	HIDFocus        bool   `json:"hid_focus"`
-	DisplaySleep    bool   `json:"display_sleep"`
+	IntervalSeconds int      `json:"interval_seconds"`
+	Key             string   `json:"key"`
+	TargetApps      []string `json:"target_apps"`
+	DisplaySleep    bool     `json:"display_sleep"`
+
+	// TargetApp is the single app an earlier version saved. It is still read.
+	TargetApp string `json:"target_app,omitempty"`
 }
 
 // settingsPath is ~/Library/Application Support/keepawake-jiggler/settings.json
@@ -44,8 +46,7 @@ func storeSettings(path string, cfg config) error {
 	s := savedSettings{
 		IntervalSeconds: int(cfg.Interval / time.Second),
 		Key:             cfg.Key,
-		TargetApp:       cfg.TargetApp,
-		HIDFocus:        cfg.HIDFocus,
+		TargetApps:      cfg.TargetApps,
 		DisplaySleep:    cfg.DisplaySleep,
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
@@ -71,11 +72,14 @@ func applySaved(cfg config, s savedSettings, explicit map[string]bool) config {
 	if !explicit["key"] && s.Key != "" {
 		cfg.Key = s.Key
 	}
-	if !explicit["target-app"] && !explicit["target-pid"] && s.TargetApp != "" {
-		cfg.TargetApp = s.TargetApp
-	}
-	if !explicit["hid-focus"] {
-		cfg.HIDFocus = s.HIDFocus
+	if !explicit["target-app"] && !explicit["target-pid"] {
+		apps := s.TargetApps
+		if len(apps) == 0 && s.TargetApp != "" {
+			apps = []string{s.TargetApp}
+		}
+		if len(apps) > 0 {
+			cfg.TargetApps = append([]string(nil), apps...)
+		}
 	}
 	if !explicit["display-sleep"] {
 		cfg.DisplaySleep = s.DisplaySleep

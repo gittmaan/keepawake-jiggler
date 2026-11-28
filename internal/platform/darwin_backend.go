@@ -355,6 +355,12 @@ func (b *Backend) ListTargets() ([]core.Target, error) {
 	return out, nil
 }
 
+// nativeWindows implements nativeWindowLister: returns all app windows from
+// every Space via the CGI API, so AllTargets prefers this over on-screen only.
+func (b *Backend) nativeWindows() []core.Target {
+	return appWindows()
+}
+
 // TrustedForAccessibility reports whether the app may post synthetic events.
 // Posting mouse events from a process that is not trusted for Accessibility
 // is silently dropped by the system.

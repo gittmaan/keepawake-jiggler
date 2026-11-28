@@ -58,6 +58,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"keepawake-jiggler/internal/core"
@@ -127,18 +128,18 @@ func idleSeconds() time.Duration {
 	return time.Duration(float64(C.idle_seconds()) * float64(time.Second))
 }
 
-// largestWindow returns the biggest on-screen window of the target's
-// process. A Citrix desktop session is one large window; the launcher and
+// onScreenWindow returns the biggest window of the process that is on screen
+// right now. A Citrix desktop session is one large window; the launcher and
 // small helper windows are ignored by taking the largest.
-func (b *Backend) largestWindow(t core.Target) (core.Rect, bool) {
+func (b *Backend) onScreenWindow(pid int32) (core.Rect, bool) {
 	targets, err := b.ListTargets()
 	if err != nil {
-		return t.Bounds, !t.Bounds.IsEmpty()
+		return core.Rect{}, false
 	}
 	var best core.Rect
 	var bestArea float64
 	for _, w := range targets {
-		if w.PID != t.PID {
+		if w.PID != pid {
 			continue
 		}
 		area := (w.Bounds.MaxX - w.Bounds.MinX) * (w.Bounds.MaxY - w.Bounds.MinY)
@@ -146,17 +147,41 @@ func (b *Backend) largestWindow(t core.Target) (core.Rect, bool) {
 			best, bestArea = w.Bounds, area
 		}
 	}
-	if bestArea == 0 {
-		return t.Bounds, !t.Bounds.IsEmpty()
-	}
-	return best, true
+	return best, bestArea > 0
 }
+
+// windowAfterActivation finds the target's window once it has been brought
+// forward. The app may be on another Space or in full screen, in which case
+// macOS switches Spaces with an animation and the window only shows up in the
+// on-screen list a moment later, so this polls briefly. If it never shows up,
+// the bounds found when the target was chosen are the fallback.
+func (b *Backend) windowAfterActivation(t core.Target) (core.Rect, bool) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if r, ok := b.onScreenWindow(t.PID); ok {
+			return r, true
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return t.Bounds, !t.Bounds.IsEmpty()
+}
+
+// nudgeMu keeps two nudges (a scheduled round and "Nudge Now") from fighting
+// over which app is in front.
+var nudgeMu sync.Mutex
 
 // FocusNudge sends real, HID-level input to the target's window: it brings
 // the application forward, moves the pointer inside its window, taps a
 // harmless key, then puts the pointer and the previously active application
 // back. Because the events come from the real event stream while the viewer
 // is frontmost, the Citrix viewer forwards them to the remote session.
+//
+// It returns a *Skipped, not nil, when it deliberately does nothing because
+// the person is busy, so that the caller never reports a skip as a nudge.
+// Every step is written to Logf.
 func (b *Backend) FocusNudge(t core.Target, key string) error {
 	spec, err := keyFor(key)
 	if err != nil {
@@ -166,37 +191,54 @@ func (b *Backend) FocusNudge(t core.Target, key string) error {
 		return errors.New("target has no process id")
 	}
 
+	nudgeMu.Lock()
+	defer nudgeMu.Unlock()
+
+	label := fmt.Sprintf("%s (pid %d)", t.App, t.PID)
 	prevPID, _ := frontmostAppPID()
-	if prevPID == t.PID && idleSeconds() < userActiveWindow {
-		return nil // real input is already flowing into the target
+	idle := idleSeconds()
+	Logf("%s: start; frontmost app is pid %d, last keyboard/mouse input %.1fs ago", label, prevPID, idle.Seconds())
+
+	if prevPID == t.PID && idle < userActiveWindow {
+		// Real input is already flowing into the target.
+		return &Skipped{Reason: fmt.Sprintf("already in front and you used the keyboard or mouse %.0fs ago", idle.Seconds())}
 	}
 
 	// Wait for the person to pause so a key tap never lands in their work.
 	deadline := time.Now().Add(quietWait)
 	for idleSeconds() < quietNeeded {
 		if time.Now().After(deadline) {
-			return nil // busy; try again at the next interval
+			return &Skipped{Reason: fmt.Sprintf("you kept using the keyboard or mouse for %s, so it was not brought forward", quietWait)}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 
-	win, ok := b.largestWindow(t)
-	if !ok {
-		return errors.New("could not find a window for the target")
-	}
-	center := core.Point{X: (win.MinX + win.MaxX) / 2, Y: (win.MinY + win.MaxY) / 2}
 	prevPointer, _ := b.PointerLocation()
 
+	Logf("%s: bringing it forward", label)
 	if C.activate_pid(C.int(t.PID)) == 0 {
 		return errors.New("could not bring the target forward (is Accessibility granted?)")
 	}
 	defer func() {
 		_ = b.JiggleGlobal(prevPointer)
+		restored := "it was already the frontmost app"
 		if prevPID != 0 && prevPID != t.PID {
 			C.activate_pid(C.int(prevPID))
+			restored = fmt.Sprintf("restored focus to pid %d", prevPID)
 		}
+		Logf("%s: done; %s, pointer put back", label, restored)
 	}()
 	time.Sleep(focusSettle)
+
+	// Look for the window only now: before activation it may be on another
+	// Space, where it has no position on the current screen.
+	win, ok := b.windowAfterActivation(t)
+	if !ok {
+		return errors.New("could not find a window for the target")
+	}
+	center := core.Point{X: (win.MinX + win.MaxX) / 2, Y: (win.MinY + win.MaxY) / 2}
+	Logf("%s: window %.0fx%.0f at %.0f,%.0f; moving the pointer to %.0f,%.0f",
+		label, win.MaxX-win.MinX, win.MaxY-win.MinY, win.MinX, win.MinY, center.X, center.Y)
 
 	// Two distinct positions, so the viewer sees a move, not a repeat.
 	if err := b.JiggleGlobal(center); err != nil {
@@ -216,5 +258,6 @@ func (b *Backend) FocusNudge(t core.Target, key string) error {
 	// Always release, so a modifier is never left held down.
 	C.post_key_event(C.ushort(spec.code), 0, mask)
 	time.Sleep(focusSettle)
+	Logf("%s: tapped %s", label, key)
 	return nil
 }
